@@ -1,0 +1,26 @@
+# Core API framework
+fastapi
+uvicorn
+
+# PDF parsing (local)
+pdfplumber
+
+# Security: password hashing + JWT token generation
+passlib[bcrypt]
+pyjwt
+
+# File uploads via FastAPI (multipart/ form-data support)
+python-multipart
+
+# Data processing
+pandas
+openpyxl
+
+# OpenAI for accurate financial data extraction (required for 100% accuracy)
+openai
+
+# AWS SDK for S3 operations
+boto3
+
+# Environment variable management
+python-dotenv
