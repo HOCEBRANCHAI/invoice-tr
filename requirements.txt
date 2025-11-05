@@ -4,6 +4,7 @@ uvicorn
 
 # PDF parsing (local)
 pdfplumber
+PyPDF2>=3.0
 
 # Security: password hashing + JWT token generation
 passlib[bcrypt]
@@ -17,10 +18,10 @@ pandas
 openpyxl
 
 # OpenAI for accurate financial data extraction (required for 100% accuracy)
-openai
+openai>=1.0
 
-# AWS SDK for S3 operations
-boto3
+# AWS SDK for S3 operations and Textract
+boto3>=1.20
 
 # Environment variable management
 python-dotenv
