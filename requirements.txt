@@ -5,6 +5,8 @@ uvicorn
 # PDF parsing (local)
 pdfplumber
 PyPDF2>=3.0
+pdf2image
+Pillow
 
 # Security: password hashing + JWT token generation
 passlib[bcrypt]
@@ -25,3 +27,6 @@ boto3>=1.20
 
 # Environment variable management
 python-dotenv
+
+# HTTP requests for FX conversion
+requests

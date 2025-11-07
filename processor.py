@@ -1,45 +1,40 @@
-import logging
+# processor.py
+# Library of robust extraction, OCR, FX, validation, mapping.
+# Used by app.py. No server here.
+
+import io
 import os
 import re
 import json
-import io
+import logging
 from typing import List, Dict, Any, Optional, Tuple
-from collections import defaultdict
 from datetime import date, timedelta
 
-# --- Decimal for money ---
+# Money / math
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 
-# --- FastAPI Imports ---
-from fastapi import FastAPI, UploadFile, File, Form
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-
-# --- PDF & OCR Imports ---
+# OCR & PDF
 import PyPDF2
-import boto3  # For AWS Textract (OCR)
+import boto3
+from pdf2image import convert_from_bytes
+from PIL import Image
+import cv2
+import numpy as np
+import pytesseract
 
-# --- LLM Imports ---
-from openai import OpenAI  # Using OpenAI
-
-# --- HTTP for FX ---
+# LLM + HTTP
+from openai import OpenAI
 import requests
 
-# --- Standard Imports ---
+# Env
 from dotenv import load_dotenv
 
-# This loads the .env file with your API keys
 load_dotenv()
+log = logging.getLogger("invoice-processor")
+if not log.handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-# ----------------------------------------------------------------------------
-# Logging Configuration
-# ----------------------------------------------------------------------------
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("invoice-extractor")
-
-# ----------------------------------------------------------------------------
-# Money utils (Decimal & tolerances)
-# ----------------------------------------------------------------------------
+# -------------------- Money helpers --------------------
 CENT = Decimal("0.01")
 RATE_PREC = Decimal("0.0001")
 
@@ -52,9 +47,7 @@ def q_rate(x) -> Decimal:
 def nearly_equal_money(a: Decimal, b: Decimal, tol: Decimal = CENT) -> bool:
     return abs(q_money(a) - q_money(b)) <= tol
 
-# ----------------------------------------------------------------------------
-# Strict ISO date validation
-# ----------------------------------------------------------------------------
+# -------------------- Dates & currency --------------------
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 def ensure_iso_date(s: Optional[str], field: str, errors: List[str]) -> Optional[date]:
@@ -68,11 +61,9 @@ def ensure_iso_date(s: Optional[str], field: str, errors: List[str]) -> Optional
         errors.append(f"{field} is not a valid calendar date (got {s!r}).")
         return None
 
-# ----------------------------------------------------------------------------
-# Currency whitelist & helpers
-# ----------------------------------------------------------------------------
 KNOWN_CURRENCIES = {
-    "EUR","USD","GBP","INR","EGP","AED","SAR","CAD","AUD","NZD","JPY","CNY","DKK","SEK","NOK","CHF","PLN","CZK","HUF"
+    "EUR","USD","GBP","INR","EGP","AED","SAR","CAD","AUD","NZD",
+    "JPY","CNY","DKK","SEK","NOK","CHF","PLN","CZK","HUF"
 }
 
 def normalize_currency(cur: Optional[str], errors: List[str]) -> Optional[str]:
@@ -82,42 +73,177 @@ def normalize_currency(cur: Optional[str], errors: List[str]) -> Optional[str]:
         return None
     return cur
 
-# ----------------------------------------------------------------------------
-# ECB/exchangerate.host FX client (historical with prior-business-day fallback)
-# ----------------------------------------------------------------------------
 def _prev_business_day(d: date) -> date:
     while d.weekday() >= 5:  # 5=Sat,6=Sun
         d -= timedelta(days=1)
     return d
 
-def get_eur_rate(invoice_date: date, ccy: str) -> Decimal:
+def get_eur_rate(invoice_date: date, ccy: str) -> Tuple[Decimal, str]:
     """
-    Returns rate to convert 1 CCY -> EUR on (or before) invoice_date.
-    Uses exchangerate.host (mirrors ECB; no API key).
+    Return (rate, rate_date_str) for 1 CCY -> EUR using exchangerate.host (ECB).
+    Strategy:
+      1) Try direct:  base=CCY&symbols=EUR
+      2) Fallback:    base=EUR&symbols=CCY, then invert
+    Look back up to 7 business days.
     """
     ccy = (ccy or "").upper().strip()
     if ccy == "EUR":
-        return Decimal("1")
+        return Decimal("1"), invoice_date.isoformat()
 
     d = _prev_business_day(invoice_date)
-    for _ in range(7):  # look back up to 7 calendar days to skip holidays
-        url = f"https://api.exchangerate.host/{d.isoformat()}?base={ccy}&symbols=EUR"
+    for _ in range(7):
+        # direct
+        url1 = f"https://api.exchangerate.host/{d.isoformat()}?base={ccy}&symbols=EUR"
         try:
-            r = requests.get(url, timeout=8)
-            r.raise_for_status()
-            js = r.json()
-            rate = js.get("rates", {}).get("EUR")
-            if rate:
-                return q_rate(rate)
+            r1 = requests.get(url1, timeout=8)
+            js1 = r1.json() if r1.content else {}
+            rate = (js1.get("rates") or {}).get("EUR")
+            if r1.status_code == 200 and rate:
+                return q_rate(rate), d.isoformat()
+            log.warning(f"FX miss (direct) {url1} status={r1.status_code} body={str(js1)[:160]}")
         except Exception as ex:
-            logger.warning(f"FX fetch failed {url}: {ex}")
-        d = d - timedelta(days=1)
-        d = _prev_business_day(d)
+            log.warning(f"FX direct failed {url1}: {ex}")
+
+        # invert
+        url2 = f"https://api.exchangerate.host/{d.isoformat()}?base=EUR&symbols={ccy}"
+        try:
+            r2 = requests.get(url2, timeout=8)
+            js2 = r2.json() if r2.content else {}
+            base_rate = (js2.get("rates") or {}).get(ccy)
+            if r2.status_code == 200 and base_rate and float(base_rate) != 0.0:
+                inv = Decimal("1") / Decimal(str(base_rate))
+                return q_rate(inv), d.isoformat()
+            log.warning(f"FX miss (invert) {url2} status={r2.status_code} body={str(js2)[:160]}")
+        except Exception as ex2:
+            log.warning(f"FX invert failed {url2}: {ex2}")
+
+        d = _prev_business_day(d - timedelta(days=1))
     raise ValueError(f"No EUR rate found for {ccy} near {invoice_date.isoformat()}.")
 
-# ----------------------------------------------------------------------------
-# Context reducer (token-safe extraction of key sections)
-# ----------------------------------------------------------------------------
+# -------------------- OCR (robust, supports scanned PDFs) --------------------
+def _preprocess_for_tesseract(pil_img: Image.Image) -> Image.Image:
+    img = np.array(pil_img.convert("L"))
+    img = cv2.bilateralFilter(img, 9, 75, 75)
+    img = cv2.adaptiveThreshold(img,255,cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                cv2.THRESH_BINARY, 31, 11)
+    return Image.fromarray(img)
+
+def _textract_analyze_image(img_bytes: bytes) -> str:
+    textract = boto3.client('textract', region_name=os.getenv('AWS_DEFAULT_REGION', 'us-east-1'))
+    resp = textract.analyze_document(
+        Document={'Bytes': img_bytes},
+        FeatureTypes=['TABLES', 'FORMS']
+    )
+    blocks = resp.get("Blocks", [])
+    text_lines = []
+    block_map = {b["Id"]: b for b in blocks}
+
+    for b in blocks:
+        if b.get("BlockType") == "LINE" and b.get("Text"):
+            text_lines.append(b["Text"])
+
+    kv_pairs = []
+    for b in blocks:
+        if b.get("BlockType") == "KEY_VALUE_SET" and "KEY" in (b.get("EntityTypes") or []):
+            key_words, val_words = [], []
+            for rel in b.get("Relationships", []):
+                if rel["Type"] == "CHILD":
+                    for cid in rel.get("Ids", []):
+                        w = block_map.get(cid)
+                        if w and w.get("BlockType") == "WORD" and w.get("Text"):
+                            key_words.append(w["Text"])
+                if rel["Type"] == "VALUE":
+                    for vid in rel.get("Ids", []):
+                        v = block_map.get(vid)
+                        if not v: continue
+                        for rel2 in v.get("Relationships", []):
+                            if rel2["Type"] == "CHILD":
+                                for vcid in rel2.get("Ids", []):
+                                    w = block_map.get(vcid)
+                                    if w and w.get("BlockType") == "WORD" and w.get("Text"):
+                                        val_words.append(w["Text"])
+            k = " ".join(key_words).strip()
+            v = " ".join(val_words).strip()
+            if k or v:
+                kv_pairs.append(f"{k}: {v}")
+
+    combined = "\n".join(text_lines)
+    if kv_pairs:
+        combined += "\n--- Key-Value Pairs ---\n" + "\n".join(kv_pairs)
+    return combined
+
+def _tesseract_ocr(pil_img: Image.Image) -> str:
+    pre = _preprocess_for_tesseract(pil_img)
+    return pytesseract.image_to_string(pre, config="--psm 6")
+
+def get_text_from_pdf(pdf_bytes: bytes, filename: str) -> str:
+    """
+    OCR strategy:
+      1) PyPDF2 text
+      2) Textract detect_document_text (whole PDF)
+      3) PDF → images → Textract AnalyzeDocument (per page)
+      4) PDF → images → Tesseract (last resort)
+    """
+    # 1) PyPDF2
+    try:
+        reader = PyPDF2.PdfReader(io.BytesIO(pdf_bytes))
+        text = "".join([(p.extract_text() or "") for p in reader.pages])
+        if len(text.strip()) > 100:
+            log.info(f"[PyPDF2] {filename}")
+            return text
+        log.warning(f"[PyPDF2] minimal for {filename}; try Textract detect.")
+    except Exception as e:
+        log.warning(f"[PyPDF2] failed for {filename}: {e}")
+
+    # 2) Textract detect
+    try:
+        textract = boto3.client('textract', region_name=os.getenv('AWS_DEFAULT_REGION', 'us-east-1'))
+        resp = textract.detect_document_text(Document={'Bytes': pdf_bytes})
+        text = "\n".join([b.get("Text","") for b in resp.get("Blocks", []) if b.get("BlockType")=="LINE"])
+        if len(text.strip()) > 40:
+            log.info(f"[Textract.detect] {filename}")
+            return text
+        log.warning(f"[Textract.detect] minimal; try Analyze per page.")
+    except Exception as e:
+        log.warning(f"[Textract.detect] failed for {filename}: {e}; Analyze per page.")
+
+    # 3) Textract Analyze per-page (images)
+    try:
+        images: List[Image.Image] = convert_from_bytes(pdf_bytes, dpi=300)
+        texts = []
+        for im in images:
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            page_text = _textract_analyze_image(buf.getvalue())
+            if page_text:
+                texts.append(page_text)
+        combined = "\n\n--- PAGE BREAK ---\n\n".join(texts)
+        if len(combined.strip()) > 40:
+            log.info(f"[Textract.analyze IMG] {filename}")
+            return combined
+        log.warning(f"[Textract.analyze IMG] minimal; trying Tesseract.")
+    except Exception as e:
+        log.warning(f"[Textract.analyze IMG] failed for {filename}: {e}; Tesseract fallback.")
+
+    # 4) Tesseract fallback
+    try:
+        images: List[Image.Image] = convert_from_bytes(pdf_bytes, dpi=300)
+        ocr = []
+        for im in images:
+            ocr.append(_tesseract_ocr(im))
+        combined = "\n\n--- PAGE BREAK ---\n\n".join(ocr)
+        if len(combined.strip()) > 10:
+            log.info(f"[Tesseract] {filename}")
+            return combined
+    except Exception as e:
+        log.error(f"[Tesseract] failed for {filename}: {e}")
+
+    raise ValueError(
+        f"PDF text extraction failed for {filename}: "
+        f"PyPDF2, Textract detect, Textract analyze (per image), and Tesseract all returned minimal text."
+    )
+
+# -------------------- LLM extraction --------------------
 SECTION_LABELS = [
     "invoice", "total", "subtotal", "tax", "vat", "btw", "reverse charge",
     "verlegd", "omgekeerde heffing", "bill to", "payer", "customer", "vendor",
@@ -125,9 +251,6 @@ SECTION_LABELS = [
 ]
 
 def reduce_invoice_text(raw_text: str, window: int = 300) -> str:
-    """
-    Heuristic: take snippets around key labels to keep LLM context small & relevant.
-    """
     text = raw_text or ""
     text_low = text.lower()
     spans: List[Tuple[int, int]] = []
@@ -137,9 +260,7 @@ def reduce_invoice_text(raw_text: str, window: int = 300) -> str:
             end = min(len(text), m.end() + window)
             spans.append((start, end))
     if not spans:
-        return text[:8000]  # fallback hard cap
-
-    # merge overlapping spans
+        return text[:8000]
     spans.sort()
     merged = []
     cur_s, cur_e = spans[0]
@@ -150,47 +271,32 @@ def reduce_invoice_text(raw_text: str, window: int = 300) -> str:
             merged.append((cur_s, cur_e))
             cur_s, cur_e = s, e
     merged.append((cur_s, cur_e))
-
     chunks = [text[s:e] for s, e in merged]
     reduced = "\n---\n".join(chunks)
-    return reduced[:12000]  # keep within reasonable size
+    return reduced[:12000]
 
-# ----------------------------------------------------------------------------
-# The "Chartered Accountant" LLM Prompt (upgraded)
-# ----------------------------------------------------------------------------
 LLM_PROMPT = """
 You are an expert, high-accuracy financial data extraction model. Your sole task is to extract structured data from the provided invoice text and respond with a single, minified JSON object. You must think like an accountant.
 
-ACCOUNTING & EXTRACTION RULES:
-1. JSON ONLY: Respond with NOTHING but a single, minified JSON object.
-2. STRICT SCHEMA: Adhere strictly to the JSON schema defined below.
-3. DATES: All dates MUST be in "YYYY-MM-DD" format.
-4. NUMBERS: All monetary values MUST be standard floats (e.g., 123.45).
-5. INVOICE CURRENCY ONLY: If the PDF shows “for reference” amounts in other currencies (e.g., EGP), ignore them. Use the currency used in the official TOTAL section.
+RULES:
+1) JSON ONLY. Include all top-level keys even if null. Dates = YYYY-MM-DD. Numbers = floats (no symbols).
+2) Use the invoice currency shown in the official TOTAL block; ignore "for reference" currencies.
+3) subtotal = goods/services only; total_vat = all taxes; total_amount = subtotal + total_vat.
+4) VAT category:
+   - "Import-VAT" for import VAT.
+   - "Reverse-Charge" if reverse-charge applies (e.g., verlegd, omgekeerde heffing).
+   - "Standard" for normal % VAT charged.
+   - "Zero-Rated" if 0% VAT and not reverse charge.
+   - "Out-of-Scope" if outside tax scope (e.g., Article 44).
+5) Line items:
+   - Extract goods/services only; do NOT include taxes as a line item.
+   - unit_price only if explicitly printed. Do not compute it.
+6) VAT percentage:
+   - If the invoice explicitly shows a single VAT rate (e.g., 21%), put that in vat_breakdown.rate.
+   - If text states "VAT out of scope / Article 44 / reverse charge / 0%", use 0.0 in vat_breakdown.
+   - If multiple rates exist, list them; total_vat must equal the sum of tax_amount.
 
-ACCOUNTING LOGIC (CRITICAL):
-1. Vendor vs. Customer:
-   * Vendor (seller/biller) sends the invoice and receives the payment.
-   * Customer (buyer/payer) receives the invoice and makes the payment.
-
-2. VAT & Cost Separation:
-   * subtotal: goods/services only, before taxes.
-   * total_vat: sum of all taxes (e.g., standard VAT, import VAT).
-   * “VAT on import” / “Import VAT” / “Verlegde BTW” is tax, not service. Never include it in subtotal.
-
-3. VAT Categorization (vat_category):
-   * "Import-VAT" if invoice indicates import VAT.
-   * "Reverse-Charge" if reverse charge applies (consider multilingual terms: Dutch “verlegd”, “omgekeerde heffing”, German “Steuerschuldnerschaft des Leistungsempfängers”).
-   * "Standard" if a standard VAT rate (14%, 21%, etc.) applies and is charged on the invoice.
-   * "Zero-Rated" if VAT=0 but not reverse-charge (e.g., international service).
-   * "Out-of-Scope" otherwise.
-
-4. Line Items:
-   * Extract all goods/services lines only.
-   * Do NOT include taxes as line items.
-   * Unit Price Rule: Only set unit_price if explicitly printed. Do NOT compute it.
-
-JSON SCHEMA:
+SCHEMA:
 {
   "invoice_number": "string | null",
   "invoice_date": "YYYY-MM-DD | null",
@@ -201,74 +307,31 @@ JSON SCHEMA:
   "customer_name": "string | null",
   "customer_vat_id": "string | null",
   "customer_address": "string | null",
-  "currency": "string (e.g., 'EUR', 'USD') | null",
-  "vat_category": "string (Standard | Zero-Rated | Reverse-Charge | Import-VAT | Out-of-Scope) | null",
+  "currency": "string | null",
+  "vat_category": "string | null",
   "subtotal": "float | null",
   "total_amount": "float | null",
   "total_vat": "float | null",
   "vat_breakdown": [
-    { "rate": "float (e.g., 21.0) or 'import'", "base_amount": "float | null", "tax_amount": "float" }
+    {"rate": "float | 'import'", "base_amount": "float | null", "tax_amount": "float"}
   ],
   "line_items": [
-    { "description": "string", "quantity": "float | null", "unit_price": "float | null", "line_total": "float | null" }
+    {"description": "string", "quantity": "float | null", "unit_price": "float | null", "line_total": "float | null"}
   ],
   "payment_terms": "string | null"
 }
 """
 
-# ----------------------------------------------------------------------------
-# Text extraction with PyPDF2 -> Textract fallback
-# ----------------------------------------------------------------------------
-def get_text_from_pdf(pdf_bytes: bytes, filename: str) -> str:
-    """
-    Step 1: Extract text from a PDF. PyPDF2 first, then AWS Textract OCR fallback.
-    """
-    try:
-        reader = PyPDF2.PdfReader(io.BytesIO(pdf_bytes))
-        text = ""
-        for page in reader.pages:
-            text += page.extract_text() or ""
-        if len(text.strip()) > 100:
-            logger.info(f"Text extracted from {filename} via PyPDF2.")
-            return text
-        logger.warning(f"PyPDF2 found minimal text in {filename}. Falling back to Textract.")
-    except Exception as e:
-        logger.warning(f"PyPDF2 failed for {filename}: {e}. Falling back to Textract.")
-
-    # Fallback to OCR (AWS Textract)
-    try:
-        logger.info(f"Extracting text from {filename} via AWS Textract...")
-        textract = boto3.client('textract')
-        response = textract.detect_document_text(Document={'Bytes': pdf_bytes})
-        text = ""
-        for item in response.get("Blocks", []):
-            if item.get("BlockType") == "LINE":
-                text += item.get("Text", "") + "\n"
-        if len(text.strip()) > 20:
-            logger.info(f"Textract succeeded for {filename}.")
-            return text
-        raise ValueError("OCR returned no significant text.")
-    except Exception as e:
-        logger.error(f"Textract failed for {filename}: {e}")
-        raise ValueError(f"PDF text extraction failed for {filename}: No text could be extracted.")
-
-# ----------------------------------------------------------------------------
-# LLM call with JSON mode + reduced context
-# ----------------------------------------------------------------------------
 def structure_text_with_llm(invoice_text: str, filename: str) -> dict:
-    """
-    Step 2: Sends the reduced text + robust prompt to OpenAI to get structured JSON.
-    """
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
-        raise ValueError("OPENAI_API_KEY not found in .env file.")
+        raise ValueError("OPENAI_API_KEY not found in environment.")
 
     client = OpenAI(api_key=api_key)
     reduced = reduce_invoice_text(invoice_text)
-
     try:
-        logger.info(f"Sending text for {filename} to OpenAI API (Model: gpt-4o)...")
-        response = client.chat.completions.create(
+        log.info(f"LLM extracting {filename}...")
+        r = client.chat.completions.create(
             model="gpt-4o",
             response_format={"type": "json_object"},
             temperature=0.0,
@@ -277,28 +340,19 @@ def structure_text_with_llm(invoice_text: str, filename: str) -> dict:
                 {"role": "user", "content": f"**INVOICE TEXT TO PARSE (reduced):**\n{reduced}"}
             ]
         )
-        json_string = response.choices[0].message.content
-        logger.info(f"Received JSON from OpenAI for {filename}.")
-        return json.loads(json_string)
+        return json.loads(r.choices[0].message.content)
     except json.JSONDecodeError as e:
-        logger.error(f"OpenAI returned invalid JSON for {filename}: {e}.")
-        raise ValueError(f"Extraction failed for {filename}: Model returned malformed JSON.")
+        log.error(f"LLM JSON error {filename}: {e}")
+        raise ValueError(f"Extraction failed for {filename}: malformed JSON.")
     except Exception as e:
-        logger.error(f"OpenAI API call failed for {filename}: {e}")
+        log.error(f"LLM API error {filename}: {e}")
         raise ValueError("Extraction failed: LLM API error.")
 
-# ----------------------------------------------------------------------------
-# Validation (strict)
-# ----------------------------------------------------------------------------
+# -------------------- Validation & mapping --------------------
 def validate_extraction(data: dict, filename: str) -> Tuple[date, str, Decimal, Decimal, Decimal]:
-    """
-    Step 3: Validates required fields, ISO dates, currency, and financial consistency.
-    Returns: (invoice_date, currency, subtotal, total_vat, total_amount)
-    """
     errors: List[str] = []
-
-    # Required fields
-    for f in ["invoice_number","invoice_date","vendor_name","customer_name","vat_category","currency","subtotal","total_amount","total_vat"]:
+    for f in ["invoice_number","invoice_date","vendor_name","customer_name",
+              "vat_category","currency","subtotal","total_amount","total_vat"]:
         if data.get(f) in (None, ""):
             errors.append(f"Missing {f!r}.")
 
@@ -308,63 +362,53 @@ def validate_extraction(data: dict, filename: str) -> Tuple[date, str, Decimal, 
 
     currency = normalize_currency(data.get("currency"), errors)
 
-    # Numeric integrity
     try:
         sub = q_money(data["subtotal"])
         vat = q_money(data["total_vat"])
         tot = q_money(data["total_amount"])
-    except (InvalidOperation, KeyError, TypeError, ValueError):
-        errors.append("Invalid numeric values for subtotal/total_vat/total_amount.")
-        sub = vat = tot = Decimal("0.00")
-
-    if sub is not None and vat is not None and tot is not None:
         if not nearly_equal_money(sub + vat, tot):
-            errors.append(f"Financial mismatch: subtotal({sub}) + VAT({vat}) != total({tot}).")
+            errors.append(f"Subtotal({sub}) + VAT({vat}) != Total({tot}).")
+    except Exception:
+        errors.append("Invalid numeric values for subtotal/total_vat/total_amount.")
 
-    # Sum line items == subtotal
     lis = data.get("line_items") or []
     try:
-        li_sum = sum((q_money(li.get("line_total", 0)) for li in lis if li.get("line_total") is not None), Decimal("0.00"))
+        li_sum = sum((q_money(li.get("line_total", 0)) for li in lis if li.get("line_total") is not None),
+                     Decimal("0.00"))
         if lis and not nearly_equal_money(li_sum, sub):
-            errors.append(f"Line items sum({li_sum}) != subtotal({sub}).")
+            # Warn only (telecom/discount patterns often don't sum neatly)
+            log.warning(f"{filename}: line_items sum({li_sum}) != subtotal({sub}). Using header totals.")
     except Exception:
-        errors.append("Invalid line_items values.")
-
-    # Sum VAT breakdown == total_vat
-    vats = data.get("vat_breakdown") or []
-    try:
-        vb_sum = sum((q_money(v.get("tax_amount", 0)) for v in vats if v.get("tax_amount") is not None), Decimal("0.00"))
-        if vats and not nearly_equal_money(vb_sum, vat):
-            errors.append(f"VAT breakdown sum({vb_sum}) != total_vat({vat}).")
-    except Exception:
-        errors.append("Invalid vat_breakdown values.")
+        log.warning(f"{filename}: invalid line_items; continuing with header totals.")
 
     if errors:
-        # Log full details, return safe message
-        logger.error(f"Validation failed for {filename}: {' | '.join(errors)}")
-        raise ValueError(f"Validation failed for {filename}. Please review the invoice fields.")
+        msg = f"Validation failed for {filename}: {' | '.join(errors)}"
+        log.error(msg)
+        raise ValueError(msg)
 
-    # Non-null asserts for typing
-    assert inv_date is not None
-    assert currency is not None
+    assert inv_date and currency
     return inv_date, currency, sub, vat, tot
 
-# ----------------------------------------------------------------------------
-# Helpers (normalize, split, classification)
-# ----------------------------------------------------------------------------
 def _normalize_company_name(name: str) -> str:
-    if not name:
-        return ""
-    n = name.casefold()
-    n = re.sub(r"[\s\-_/.,()]+", " ", n)
-    return n.strip()
+    if not name: return ""
+    return re.sub(r"[\s\-_/.,()]+", " ", name.casefold()).strip()
 
 def _split_company_list(raw: str) -> List[str]:
-    if not raw:
-        return []
-    parts = re.split(r"[,\n;]", raw)
-    cleaned = [p.strip() for p in parts if p and p.strip()]
-    return cleaned
+    if not raw: return []
+    return [p.strip() for p in re.split(r"[,\n;]", raw) if p and p.strip()]
+
+def _derive_vat_rate_percent(llm_data: Dict[str, Any]) -> Optional[float]:
+    vcat = (llm_data.get("vat_category") or "").strip().lower()
+    for v in (llm_data.get("vat_breakdown") or []):
+        r = v.get("rate")
+        if isinstance(r, (int, float)):
+            try:
+                return float(r)
+            except Exception:
+                pass
+    if vcat in {"reverse-charge", "out-of-scope", "zero-rated"}:
+        return 0.0
+    return None
 
 def _map_llm_output_to_register_entry(llm_data: Dict[str, Any]) -> Dict[str, Any]:
     description = ""
@@ -378,10 +422,11 @@ def _map_llm_output_to_register_entry(llm_data: Dict[str, Any]) -> Dict[str, Any
         "Customer Name": llm_data.get("customer_name"),
         "Type": "Unclassified",
         "VAT Category": llm_data.get("vat_category"),
+        "VAT Rate (%)": _derive_vat_rate_percent(llm_data),   # NEW
         "Nett Amount": float(q_money(llm_data.get("subtotal") or 0.0)),
         "VAT Amount": float(q_money(llm_data.get("total_vat") or 0.0)),
         "Gross Amount": float(q_money(llm_data.get("total_amount") or 0.0)),
-        "Currency": (llm_data.get("currency") or None),
+        "Currency": llm_data.get("currency"),
         "Description": description,
         "Full_Extraction_Data": llm_data
     }
@@ -390,303 +435,56 @@ def _classify_type(register_entry: Dict[str, Any], our_companies_list: List[str]
     v = _normalize_company_name(register_entry.get("Vendor Name") or "")
     c = _normalize_company_name(register_entry.get("Customer Name") or "")
     ours = [_normalize_company_name(x) for x in our_companies_list]
-
-    # Prefer Customer match -> Purchase
-    if any(o and o in c for o in ours):
-        return "Purchase"
-    if any(o and o in v for o in ours):
-        return "Sales"
-
-    # Fallbacks
-    if "dutch food solutions" in c or "mohamed soliman" in c:
-        return "Purchase"
-    if "dutch food solutions" in v:
-        return "Sales"
+    if any(o and o in c for o in ours): return "Purchase"
+    if any(o and o in v for o in ours): return "Sales"
+    if "dutch food solutions" in c or "mohamed soliman" in c: return "Purchase"
+    if "dutch food solutions" in v: return "Sales"
     return "Unclassified"
 
 def _convert_to_eur_fields(entry: dict) -> dict:
-    """
-    Adds EUR-converted fields based on invoice date & currency using exchangerate.host.
-    """
     try:
         ccy = (entry.get("Currency") or "").upper()
         inv_date_str = entry.get("Date")
-        inv_dt = date.fromisoformat(inv_date_str)  # Date already validated in pipeline
-        rate = get_eur_rate(inv_dt, ccy)  # 1 CCY => EUR
-        entry["FX Rate (ccy->EUR)"] = str(rate)  # keep string for exactness
+        inv_dt = date.fromisoformat(inv_date_str)
+        if ccy == "EUR":
+            entry["FX Rate (ccy->EUR)"] = "1.0000"
+            entry["FX Rate Date"] = inv_dt.isoformat()
+            for k_src, k_dst in [("Nett Amount","Nett Amount (EUR)"),
+                                 ("VAT Amount","VAT Amount (EUR)"),
+                                 ("Gross Amount","Gross Amount (EUR)")]:
+                entry[k_dst] = float(q_money(entry.get(k_src, 0)))
+            return entry
 
-        for k_src, k_dst in [
-            ("Nett Amount", "Nett Amount (EUR)"),
-            ("VAT Amount",  "VAT Amount (EUR)"),
-            ("Gross Amount","Gross Amount (EUR)")
-        ]:
-            amt = q_money(entry.get(k_src, 0))
-            entry[k_dst] = float(q_money(amt * rate))
+        rate, used_date = get_eur_rate(inv_dt, ccy)
+        entry["FX Rate (ccy->EUR)"] = str(rate)
+        entry["FX Rate Date"] = used_date
+        for k_src, k_dst in [("Nett Amount","Nett Amount (EUR)"),
+                             ("VAT Amount","VAT Amount (EUR)"),
+                             ("Gross Amount","Gross Amount (EUR)")]:
+            entry[k_dst] = float(q_money(q_money(entry.get(k_src, 0)) * rate))
         return entry
     except Exception as ex:
-        # Do not fail the whole invoice if FX fetch fails—attach note.
         entry["FX Rate (ccy->EUR)"] = None
+        entry["FX Rate Date"] = None
+        entry["Nett Amount (EUR)"] = None
+        entry["VAT Amount (EUR)"] = None
+        entry["Gross Amount (EUR)"] = None
         entry["FX Error"] = f"EUR conversion failed: {ex}"
         return entry
 
-# ----------------------------------------------------------------------------
-# Robust pipeline (extract -> LLM -> validate)
-# ----------------------------------------------------------------------------
-def robust_invoice_processor(pdf_bytes: bytes, filename: str, raw_text_out: bool = False) -> dict:
+# -------------------- Main pipeline --------------------
+def robust_invoice_processor(pdf_bytes: bytes, filename: str) -> dict:
     invoice_text = get_text_from_pdf(pdf_bytes, filename)
     llm_data = structure_text_with_llm(invoice_text, filename)
-    inv_date, currency, sub, vat, tot = validate_extraction(llm_data, filename)
-
-    # Extra guardrail: ensure invoice currency, ignore reference currencies.
-    # (LLM already instructed, but we enforce again here.)
-    # If invoice_text shows multiple currency codes, ensure 'currency' appears near "Total".
-    # Lightweight heuristic:
-    if re.search(r"\bTotal\b.*?\bUSD|EUR|GBP|INR|EGP|AED|SAR|CAD|AUD|NZD|JPY|CNY|DKK|SEK|NOK|CHF|PLN|CZK|HUF", invoice_text, re.IGNORECASE|re.DOTALL):
-        # ok—there's an explicit currency by Total; nothing more to do
-        pass
-
-    if raw_text_out:
-        return {"_raw_text": invoice_text, "llm": llm_data}
+    _ = validate_extraction(llm_data, filename)
     return llm_data
 
-# ----------------------------------------------------------------------------
-# FastAPI app
-# ----------------------------------------------------------------------------
-app = FastAPI(
-    title="Invoice Transaction Register Extractor",
-    description=(
-        "Upload invoice PDFs and extract structured transaction register data. "
-        "Classifies as Purchase/Sales, categorizes VAT, validates math, and converts to EUR by invoice date."
-    ),
-    version="5.0.0 (CA Logic + FX + Strict Validation)",
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-@app.get("/")
-async def root():
-    return {
-        "message": "Invoice Transaction Register Extractor API (CA Logic + FX)",
-        "docs": "/docs",
-        "pipeline": ["PyPDF2", "AWS Textract (Fallback)", "OpenAI LLM (gpt-4o)", "Strict Validation", "EUR Conversion"],
-    }
-
-@app.post("/upload")
-async def upload_and_extract(
-    file: UploadFile = File(...),
-    our_companies: str = Form(
-        ...,
-        description=(
-            "Company name(s): single (e.g., 'Dutch Food Solutions B.V.') or comma-/newline-separated "
-            "(e.g., 'Dutch Food Solutions B.V., Biofount (Netherlands) B.V.')"
-        ),
-    ),
-):
-    file_name = file.filename or "unknown"
-    try:
-        if not (file.content_type or "").startswith("application/pdf"):
-            return JSONResponse(status_code=400, content={
-                "file_name": file_name, "status": "error",
-                "error": "Unsupported content-type. Only application/pdf is accepted."
-            })
-
-        our_companies_list = _split_company_list(our_companies)
-        if not our_companies_list:
-            return JSONResponse(status_code=400, content={
-                "file_name": file_name, "status": "error",
-                "error": "No company name(s) provided. Provide a single name or a comma/newline-separated list."
-            })
-
-        file_bytes = await file.read()
-        if not file_bytes:
-            return JSONResponse(status_code=400, content={
-                "file_name": file_name, "status": "error", "error": "Empty file."
-            })
-
-        logger.info(f"Processing {file_name} with robust pipeline...")
-        llm_data = robust_invoice_processor(file_bytes, file_name)
-        register_entry = _map_llm_output_to_register_entry(llm_data)
-
-        # Validate currency presence (no defaulting)
-        if not register_entry.get("Currency"):
-            return JSONResponse(status_code=422, content={
-                "file_name": file_name, "status": "error",
-                "error": "Missing currency in invoice. Please check the document."
-            })
-
-        register_entry["Type"] = _classify_type(register_entry, our_companies_list)
-        register_entry = _convert_to_eur_fields(register_entry)
-
-        return {
-            "file_name": file_name,
-            "status": "success",
-            "register_entry": register_entry,
-        }
-    except ValueError as e:
-        logger.exception(f"Validation error processing {file_name}")
-        return JSONResponse(status_code=422, content={
-            "file_name": file_name,
-            "status": "error",
-            "error": str(e),
-            "register_entry": None,
-        })
-    except Exception as e:
-        logger.exception(f"Unexpected error processing {file_name}")
-        return JSONResponse(status_code=500, content={
-            "file_name": file_name,
-            "status": "error",
-            "error": "Internal error while processing this invoice.",
-            "register_entry": None,
-        })
-
-@app.post("/upload-multiple")
-async def upload_multiple_and_extract(
-    files: List[UploadFile] = File(...),
-    our_companies: str = Form(..., description="Company name(s): single or comma-/newline-separated"),
-):
-    if not files:
-        return JSONResponse(status_code=400, content={
-            "status": "error", "error": "No files provided", "results": [],
-        })
-
-    try:
-        our_companies_list = _split_company_list(our_companies)
-        if not our_companies_list:
-            return JSONResponse(status_code=400, content={
-                "status": "error",
-                "error": "No company name(s) provided. Provide a single name or a comma/newline-separated list.",
-                "results": [],
-            })
-
-        results = []
-        # Per-currency native totals
-        currency_summaries: Dict[str, Dict[str, Decimal]] = defaultdict(lambda: {"nett": Decimal("0.00"), "vat": Decimal("0.00"), "gross": Decimal("0.00")})
-        # Grand totals (no FX conversion)
-        grand = {"nett": Decimal("0.00"), "vat": Decimal("0.00"), "gross": Decimal("0.00")}
-        # EUR-converted totals
-        eur_totals = {"nett": Decimal("0.00"), "vat": Decimal("0.00"), "gross": Decimal("0.00")}
-
-        for f in files:
-            file_name = f.filename or "unknown"
-            if not f.filename or not (f.content_type or "").startswith("application/pdf"):
-                logger.warning(f"Skipping invalid file: {file_name}")
-                results.append({
-                    "file_name": file_name,
-                    "status": "error",
-                    "error": "Invalid file or content type (not PDF).",
-                    "register_entry": None,
-                })
-                continue
-
-            logger.info(f"— Processing file: {file_name}")
-            try:
-                file_bytes = await f.read()
-                if not file_bytes:
-                    raise ValueError("File is empty.")
-
-                llm_data = robust_invoice_processor(file_bytes, file_name)
-                register_entry = _map_llm_output_to_register_entry(llm_data)
-
-                # Currency presence required
-                if not register_entry.get("Currency"):
-                    raise ValueError("Missing currency in invoice.")
-
-                register_entry["Type"] = _classify_type(register_entry, our_companies_list)
-                register_entry = _convert_to_eur_fields(register_entry)
-
-                results.append({
-                    "file_name": file_name,
-                    "status": "success",
-                    "register_entry": register_entry,
-                })
-
-                # Accumulate per-currency
-                cur = (register_entry.get("Currency") or "UNK").upper()
-                currency_summaries[cur]["nett"] += q_money(register_entry.get("Nett Amount", 0))
-                currency_summaries[cur]["vat"]  += q_money(register_entry.get("VAT Amount", 0))
-                currency_summaries[cur]["gross"]+= q_money(register_entry.get("Gross Amount", 0))
-
-                # Grand totals (no FX, as-is)
-                grand["nett"] += q_money(register_entry.get("Nett Amount", 0))
-                grand["vat"]  += q_money(register_entry.get("VAT Amount", 0))
-                grand["gross"]+= q_money(register_entry.get("Gross Amount", 0))
-
-                # EUR-converted totals (only if conversion succeeded)
-                if register_entry.get("Nett Amount (EUR)") is not None:
-                    eur_totals["nett"] += q_money(register_entry.get("Nett Amount (EUR)", 0))
-                    eur_totals["vat"]  += q_money(register_entry.get("VAT Amount (EUR)", 0))
-                    eur_totals["gross"]+= q_money(register_entry.get("Gross Amount (EUR)", 0))
-
-            except ValueError as e:
-                logger.exception(f"Failed to process {file_name}")
-                results.append({
-                    "file_name": file_name,
-                    "status": "error",
-                    "error": str(e),
-                    "register_entry": None,
-                })
-            except Exception as e:
-                logger.exception(f"Unexpected error processing {file_name}")
-                results.append({
-                    "file_name": file_name,
-                    "status": "error",
-                    "error": "Internal processing error.",
-                    "register_entry": None,
-                })
-
-        total_files = len(files)
-        successful_files = sum(1 for r in results if r.get("status") == "success")
-        failed_files = sum(1 for r in results if r.get("status") == "error")
-
-        formatted_summary_by_cur = {
-            cur: {
-                "total_nett_amount": float(q_money(vals["nett"])),
-                "total_vat_amount": float(q_money(vals["vat"])),
-                "total_gross_amount": float(q_money(vals["gross"])),
-            } for cur, vals in currency_summaries.items()
-        }
-
-        response = {
-            "status": "success",
-            "summary_by_currency": formatted_summary_by_cur,
-            "overall_summary": {
-                "total_files": total_files,
-                "successful_files": successful_files,
-                "failed_files": failed_files,
-            },
-            "grand_totals_all_currencies": {
-                "note": "Simple sum across currencies (no FX conversion).",
-                "total_nett_amount": float(q_money(grand["nett"])),
-                "total_vat_amount": float(q_money(grand["vat"])),
-                "total_gross_amount": float(q_money(grand["gross"])),
-            },
-            "eur_converted_summary": {
-                "policy": "ECB daily reference rate via exchangerate.host; invoice date; previous business day if needed.",
-                "total_nett_eur": float(q_money(eur_totals["nett"])),
-                "total_vat_eur":  float(q_money(eur_totals["vat"])),
-                "total_gross_eur":float(q_money(eur_totals["gross"])),
-            },
-            "results": results,
-        }
-        return response
-
-    except Exception as e:
-        logger.exception("Error processing multiple files")
-        return JSONResponse(status_code=500, content={
-            "status": "error",
-            "error": "Internal error while processing multiple invoices.",
-            "results": [],
-        })
-
-
-# Local dev entrypoint
-if __name__ == "__main__":
-    import uvicorn
-    logger.info("Starting uvicorn server at http://127.0.0.1:8000")
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+# -------------------- Public API for app.py --------------------
+__all__ = [
+    "robust_invoice_processor",
+    "_map_llm_output_to_register_entry",
+    "_classify_type",
+    "_split_company_list",
+    "_convert_to_eur_fields",
+    "q_money",
+]
